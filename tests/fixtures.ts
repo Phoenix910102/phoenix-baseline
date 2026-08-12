@@ -1,0 +1,53 @@
+import type { AssessmentSession } from "../src/types";
+
+export const syntheticSession = (): AssessmentSession => ({
+  manifest: {
+    sessionId: "synthetic-session-001",
+    schemaVersion: "0.1.0",
+    protocolVersion: "0.1.0",
+    createdAt: "2026-01-01T01:00:00.000Z",
+    updatedAt: "2026-01-01T01:05:00.000Z",
+    timezone: "Asia/Taipei",
+    locale: "zh-TW",
+    userAgent: "Synthetic CI agent",
+    flow: "single",
+    requestedModules: ["simple-reaction"],
+    completedModules: ["simple-reaction"],
+    consent: { nonDiagnosticAccepted: true, localDataAccepted: true, acceptedAt: "2026-01-01T01:00:00.000Z" },
+  },
+  context: {
+    sleepHours: 7.5,
+    wakeTime: "08:00",
+    lastMealTime: "08:30",
+    medicationTaken: false,
+    caffeine: "無",
+    energy: 6,
+    stress: 3,
+    pain: 0,
+    heatDiscomfort: 1,
+    environment: "安靜室內",
+    notes: "SYNTHETIC DATA ONLY",
+  },
+  modules: {
+    "simple-reaction": {
+      moduleId: "simple-reaction",
+      startedAt: "2026-01-01T01:01:00.000Z",
+      completedAt: "2026-01-01T01:04:00.000Z",
+      trials: [{ id: "synthetic-trial-1", reactionMs: 320, premature: false, missed: false }],
+      events: [{
+        id: "synthetic-event-1",
+        sessionId: "synthetic-session-001",
+        moduleId: "simple-reaction",
+        trialIndex: 0,
+        type: "response",
+        wallTime: "2026-01-01T01:02:00.000Z",
+        monotonicMs: 1234,
+        data: { reactionMs: 320 },
+      }],
+      summary: { validTrials: 1, medianMs: 320 },
+    },
+  },
+  qualityFlags: [],
+  metrics: [],
+  claims: [],
+});

@@ -1,0 +1,38 @@
+{
+  "notice": "SYNTHETIC DATA ONLY - NOT A REAL PERSON OR HEALTH RECORD",
+  "manifest": {
+    "sessionId": "synthetic-session-001",
+    "schemaVersion": "0.1.0",
+    "protocolVersion": "0.1.0",
+    "createdAt": "2026-01-01T01:00:00.000Z",
+    "updatedAt": "2026-01-01T01:05:00.000Z",
+    "timezone": "Asia/Taipei",
+    "locale": "zh-TW",
+    "userAgent": "Synthetic CI agent",
+    "flow": "single",
+    "requestedModules": ["simple-reaction"],
+    "completedModules": ["simple-reaction"],
+    "consent": {
+      "nonDiagnosticAccepted": true,
+      "localDataAccepted": true,
+      "acceptedAt": "2026-01-01T01:00:00.000Z"
+    }
+  },
+  "context": {
+    "sleepHours": 7.5,
+    "wakeTime": "08:00",
+    "lastMealTime": "08:30",
+    "medicationTaken": false,
+    "caffeine": "無",
+    "energy": 6,
+    "stress": 3,
+    "pain": 0,
+    "heatDiscomfort": 1,
+    "environment": "安靜室內",
+    "notes": "SYNTHETIC DATA ONLY"
+  },
+  "modules": {},
+  "qualityFlags": [],
+  "metrics": [],
+  "claims": []
+}

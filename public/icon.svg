@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Phoenix Baseline PB mark">
+  <rect width="512" height="512" rx="112" fill="#12263a"/>
+  <circle cx="384" cy="128" r="58" fill="#ff715b"/>
+  <path d="M104 372V140h102c62 0 100 31 100 84 0 56-41 89-107 89h-35v59h-60Zm60-111h35c31 0 48-12 48-36 0-22-16-33-46-33h-37v69Z" fill="#f4f1ea"/>
+  <path d="M278 372V222h78c49 0 79 19 79 58 0 20-10 36-28 45 23 8 35 24 35 47h-56c0-17-11-25-34-25h-18v25h-56Zm56-82h21c17 0 25-6 25-18 0-11-8-17-24-17h-22v35Z" fill="#cfff8e"/>
+</svg>

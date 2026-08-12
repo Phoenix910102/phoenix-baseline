@@ -1,0 +1,19 @@
+{
+  "name": "Phoenix Baseline",
+  "short_name": "Baseline",
+  "description": "患者主導、資料自主的縱向 N-of-1 個人衡鑑框架。",
+  "lang": "zh-Hant",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4f1ea",
+  "theme_color": "#12263a",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

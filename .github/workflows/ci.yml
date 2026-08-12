@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run lint
+      - run: pnpm test
+      - run: pnpm run build
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm run test:e2e
+      - name: Reject likely private assessment artifacts
+        run: |
+          if find . -path ./.git -prune -o \( -iname '*.webm' -o -iname '*.wav' -o -iname '*.m4a' -o -iname '*analysis*.zip' -o -iname '*session*.zip' \) -print | grep -q .; then
+            echo 'Audio or session ZIP files are forbidden in the public repository.'
+            exit 1
+          fi

@@ -24,11 +24,23 @@ jobs:
       - run: pnpm run lint
       - run: pnpm test
       - run: pnpm run build
+        env:
+          VITE_GIT_COMMIT: ${{ github.sha }}
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm run test:e2e
       - name: Reject likely private assessment artifacts
         run: |
-          if find . -path ./.git -prune -o \( -iname '*.webm' -o -iname '*.wav' -o -iname '*.m4a' -o -iname '*analysis*.zip' -o -iname '*session*.zip' \) -print | grep -q .; then
-            echo 'Audio or session ZIP files are forbidden in the public repository.'
+          if find . \( -path ./.git -o -path ./node_modules -o -path ./dist -o -path ./test-results -o -path ./playwright-report \) -prune -o \( -iname '*.webm' -o -iname '*.wav' -o -iname '*.m4a' -o -iname '*.mp3' -o -iname '*.mp4' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.aac' -o -iname '*.mov' -o -iname '*.flac' -o -iname '*.zip' \) -print | grep -q .; then
+            echo 'Audio, video, or ZIP files are forbidden in the public repository.'
             exit 1
           fi
+          if find . \( -path ./.git -o -path ./node_modules -o -path ./dist -o -path ./test-results -o -path ./playwright-report \) -prune -o \( -iname 'phoenix-baseline-summary-*.json' -o -iname 'manifest.json' -o -iname 'device-profile.json' -o -iname 'context.json' -o -iname 'contexts.json' -o -iname 'contexts.jsonl' -o -iname 'modules.json' -o -iname 'checkpoints.json' -o -iname 'trials.jsonl' -o -iname 'events.jsonl' -o -iname 'metrics.jsonl' -o -iname 'claims.jsonl' -o -iname 'quality-flags.jsonl' -o -iname 'artifacts.json' -o -iname 'summary.json' -o -iname 'checksums.json' -o -iname '*session*.json' \) -print | grep -v '^./examples/synthetic-session.json$' | grep -q .; then
+            echo 'Likely exported assessment data is forbidden in the public repository.'
+            exit 1
+          fi
+          for fixture in examples/*.json; do
+            test ! -e "$fixture" || grep -q 'SYNTHETIC DATA ONLY' "$fixture" || {
+              echo "$fixture is not explicitly marked synthetic."
+              exit 1
+            }
+          done

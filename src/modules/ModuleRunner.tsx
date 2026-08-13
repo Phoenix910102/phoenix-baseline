@@ -1,15 +1,17 @@
-import type { ModuleId, ModuleResult, QualityFlag } from "../types";
+import type { ModuleId } from "../types";
 import { ChoiceInhibition } from "./ChoiceInhibition";
 import { SimpleReaction } from "./SimpleReaction";
 import { SpokenExpression } from "./SpokenExpression";
 import { TypingFormation } from "./TypingFormation";
 import { VisualMemory } from "./VisualMemory";
+import type { ModuleExecutionProps } from "./shared";
 
-export function ModuleRunner({ moduleId, sessionId, onComplete, onExit, onQualityFlag }: { moduleId: ModuleId; sessionId: string; onComplete: (result: ModuleResult) => void; onExit: () => void; onQualityFlag: (flag: QualityFlag) => void }) {
-  const props = { sessionId, onComplete, onExit };
+type ModuleRunnerProps = ModuleExecutionProps & { moduleId: ModuleId };
+
+export function ModuleRunner({ moduleId, ...props }: ModuleRunnerProps) {
   if (moduleId === "simple-reaction") return <SimpleReaction {...props} />;
   if (moduleId === "choice-inhibition") return <ChoiceInhibition {...props} />;
   if (moduleId === "visual-memory") return <VisualMemory {...props} />;
   if (moduleId === "typing-formation") return <TypingFormation {...props} />;
-  return <SpokenExpression {...props} onQualityFlag={onQualityFlag} />;
+  return <SpokenExpression {...props} />;
 }

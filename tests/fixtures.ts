@@ -1,25 +1,59 @@
-import type { AssessmentSession } from "../src/types";
+import { protocols } from "../src/protocols";
+import type {
+  AssessmentSession,
+  ProtocolAssignment,
+  TrialRecord,
+} from "../src/types";
 
-export const syntheticSession = (): AssessmentSession => ({
-  manifest: {
-    sessionId: "synthetic-session-001",
-    schemaVersion: "0.1.0",
-    protocolVersion: "0.1.0",
-    createdAt: "2026-01-01T01:00:00.000Z",
-    updatedAt: "2026-01-01T01:05:00.000Z",
-    timezone: "Asia/Taipei",
-    locale: "zh-TW",
-    userAgent: "Synthetic CI agent",
-    flow: "single",
-    requestedModules: ["simple-reaction"],
-    completedModules: ["simple-reaction"],
-    consent: { nonDiagnosticAccepted: true, localDataAccepted: true, acceptedAt: "2026-01-01T01:00:00.000Z" },
-  },
-  context: {
+export const SYNTHETIC_TIME = "2026-01-01T01:00:00.000Z";
+export const SYNTHETIC_EPOCH = "synthetic-clock-epoch";
+
+export const syntheticAssignment = (
+  moduleId: ProtocolAssignment["moduleId"] = "simple-reaction",
+): ProtocolAssignment => ({
+  moduleId,
+  formId: `${moduleId}-synthetic-form`,
+  rngSeed: "synthetic-seed",
+  itemBankVersion: "0.1.1",
+  randomizationAlgorithmVersion: "xmur3-mulberry32-v1",
+  conditionOrder: [],
+  reproducible: true,
+});
+
+export const syntheticTrial = (
+  overrides: Partial<TrialRecord & Record<string, unknown>> = {},
+): TrialRecord & Record<string, unknown> => ({
+  id: "synthetic-trial-1",
+  sessionId: "synthetic-session-001",
+  moduleId: "simple-reaction",
+  protocolVersion: "0.1.1",
+  formId: "simple-reaction-synthetic-form",
+  rngSeed: "synthetic-seed",
+  trialIndex: 0,
+  condition: { phase: "formal", task: "simple-reaction" },
+  stimulus: { symbol: "circle" },
+  response: { value: "tap" },
+  timing: { reactionMs: 320 },
+  quality: [],
+  contextBeforeId: "synthetic-context",
+  valid: true,
+  reactionMs: 320,
+  premature: false,
+  missed: false,
+  ...overrides,
+});
+
+export const syntheticSession = (): AssessmentSession => {
+  const assignment = syntheticAssignment();
+  const context: NonNullable<AssessmentSession["context"]> = {
+    id: "synthetic-context",
+    kind: "session",
+    capturedAt: SYNTHETIC_TIME,
     sleepHours: 7.5,
-    wakeTime: "08:00",
-    lastMealTime: "08:30",
+    wakeAt: "2026-01-01T00:00:00.000Z",
+    lastMealAt: "2026-01-01T00:30:00.000Z",
     medicationTaken: false,
+    medicationAt: null,
     caffeine: "無",
     energy: 6,
     stress: 3,
@@ -27,27 +61,110 @@ export const syntheticSession = (): AssessmentSession => ({
     heatDiscomfort: 1,
     environment: "安靜室內",
     notes: "SYNTHETIC DATA ONLY",
-  },
-  modules: {
-    "simple-reaction": {
-      moduleId: "simple-reaction",
-      startedAt: "2026-01-01T01:01:00.000Z",
-      completedAt: "2026-01-01T01:04:00.000Z",
-      trials: [{ id: "synthetic-trial-1", reactionMs: 320, premature: false, missed: false }],
-      events: [{
-        id: "synthetic-event-1",
-        sessionId: "synthetic-session-001",
-        moduleId: "simple-reaction",
-        trialIndex: 0,
-        type: "response",
-        wallTime: "2026-01-01T01:02:00.000Z",
-        monotonicMs: 1234,
-        data: { reactionMs: 320 },
-      }],
-      summary: { validTrials: 1, medianMs: 320 },
+    timestampQuality: "full",
+    minutesSinceWake: 60,
+    minutesSinceMeal: 30,
+    minutesSinceMedication: null,
+    wallTime: SYNTHETIC_TIME,
+    monotonicMs: 100,
+    timeOriginMs: 1_767_227_100_000,
+    clockEpochId: SYNTHETIC_EPOCH,
+  };
+  const trial = syntheticTrial();
+  return {
+    manifest: {
+      sessionId: "synthetic-session-001",
+      appVersion: "0.1.1",
+      schemaVersion: "0.2.0",
+      protocolVersion: "0.1.1",
+      createdAt: SYNTHETIC_TIME,
+      updatedAt: "2026-01-01T01:05:00.000Z",
+      timezone: "Asia/Taipei",
+      locale: "zh-TW",
+      userAgent: "Synthetic CI agent",
+      revision: 1,
+      rootRngSeed: "synthetic-root-seed",
+      clockEpochId: SYNTHETIC_EPOCH,
+      timeOriginMs: 1_767_227_100_000,
+      flow: "single",
+      requestedModules: ["simple-reaction"],
+      completedModules: ["simple-reaction"],
+      assignments: { "simple-reaction": assignment },
+      consent: {
+        nonDiagnosticAccepted: true,
+        localDataAccepted: true,
+        acceptedAt: SYNTHETIC_TIME,
+      },
     },
-  },
-  qualityFlags: [],
-  metrics: [],
-  claims: [],
-});
+    build: {
+      appVersion: "0.1.1",
+      gitCommit: "synthetic-commit",
+      schemaVersion: "0.2.0",
+      protocolVersion: "0.1.1",
+      serviceWorkerVersion: "0.1.1",
+    },
+    protocolSnapshot: Object.values(protocols),
+    migrationHistory: [],
+    context,
+    contexts: [context],
+    deviceProfile: {
+      id: "synthetic-device",
+      capturedAt: SYNTHETIC_TIME,
+      browser: "Synthetic browser",
+      os: "Synthetic OS",
+      userAgent: "Synthetic CI agent",
+      screenWidth: 1440,
+      screenHeight: 900,
+      devicePixelRatio: 2,
+      estimatedRefreshHz: 60,
+      refreshEstimateMethod: "raf-median-v1",
+      refreshSampleCount: 45,
+      inputProfile: {
+        modality: "keyboard",
+        preferredHand: "right",
+        keyboardLayout: "synthetic",
+      },
+    },
+    modules: {
+      "simple-reaction": {
+        moduleId: "simple-reaction",
+        runId: "synthetic-run",
+        startedAt: "2026-01-01T01:01:00.000Z",
+        completedAt: "2026-01-01T01:04:00.000Z",
+        randomization: assignment,
+        preSnapshotIds: [context.id],
+        postSnapshotId: null,
+        contextBeforeIds: [context.id],
+        trials: [trial],
+        events: [
+          {
+            id: "synthetic-event-1",
+            sessionId: "synthetic-session-001",
+            moduleId: "simple-reaction",
+            trialIndex: 0,
+            trialId: trial.id,
+            phase: "formal",
+            eventSchemaVersion: "1.0.0",
+            type: "response",
+            wallTime: "2026-01-01T01:02:00.000Z",
+            monotonicMs: 1234,
+            timeOriginMs: 1_767_227_100_000,
+            clockEpochId: SYNTHETIC_EPOCH,
+            data: {
+              response: "tap",
+              reactionMs: 320,
+              inputModality: "keyboard",
+            },
+          },
+        ],
+        artifacts: [],
+        summary: { formalPresented: 1, validTrials: 1, medianMs: 320 },
+      },
+    },
+    checkpoints: {},
+    artifacts: [],
+    qualityFlags: [],
+    metrics: [],
+    claims: [],
+  };
+};

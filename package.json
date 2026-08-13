@@ -1,6 +1,6 @@
 {
   "name": "phoenix-baseline",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Patient-led, local-first longitudinal N-of-1 assessment infrastructure.",
   "private": false,
   "license": "Apache-2.0",
@@ -42,6 +42,7 @@
     "eslint": "^9.39.0",
     "eslint-plugin-react-hooks": "^7.0.0",
     "eslint-plugin-react-refresh": "^0.4.24",
+    "fake-indexeddb": "^6.2.5",
     "globals": "^16.5.0",
     "jsdom": "^27.2.0",
     "typescript": "^5.9.0",

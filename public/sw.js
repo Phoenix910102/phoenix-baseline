@@ -1,4 +1,4 @@
-const CACHE = "phoenix-baseline-v0.1.0";
+const CACHE = "phoenix-baseline-v0.1.1";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(["./", "./manifest.webmanifest"])));

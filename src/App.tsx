@@ -1,27 +1,74 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ModuleRunner } from "./modules/ModuleRunner";
 import { modelDomains, moduleOrder, protocols } from "./protocols";
-import { deleteSession, listSessions, saveSession } from "./lib/db";
+import {
+  deleteSession,
+  listSessions,
+  saveCheckpointBundle,
+  saveImportedPackage,
+  saveSession,
+  updateSession,
+} from "./lib/db";
 import { deriveEvidence } from "./lib/scoring";
+import {
+  sessionGuardMatches,
+  type SessionGuard,
+} from "./lib/session-guard";
 import {
   downloadAnalysisZip,
   downloadSummary,
   importAnalysisZip,
 } from "./lib/export";
+import { captureDeviceProfile } from "./lib/device";
+import { currentBuildInfo, moduleAssignmentIssue } from "./lib/migration";
+import { applyVisibilityQuality } from "./lib/measurement-quality";
+import { makeAssignments, randomSeed } from "./lib/randomization";
 import { focusLossFlag, interruptionFlag } from "./lib/quality";
+import { estimateRefreshRate } from "./lib/trial-engine";
 import {
+  CLOCK_EPOCH_ID,
+  TIME_ORIGIN_MS,
+  localInputToIso,
+  minutesBetween,
+  nowStamp,
+} from "./lib/time";
+import {
+  APP_VERSION,
   PROTOCOL_VERSION,
   SCHEMA_VERSION,
   type AssessmentSession,
-  type ContextSnapshot,
+  type AudioArtifact,
   type ExportOptions,
+  type InputProfile,
+  type ModuleCheckpoint,
   type ModuleId,
+  type ModulePostSnapshot,
+  type ModulePreSnapshot,
   type ModuleResult,
   type QualityFlag,
+  type SessionContextSnapshot,
 } from "./types";
 
 type View = "home" | "model" | "sessions" | "about";
-type SessionStep = "consent" | "context" | "menu" | "report";
+type SessionStep =
+  | "consent"
+  | "context"
+  | "menu"
+  | "module-pre"
+  | "module-active"
+  | "module-post"
+  | "report";
+
+type AwaitingPostCheckpoint = Omit<ModuleCheckpoint, "status"> & {
+  status: "awaiting-post";
+  pendingResult: ModuleResult;
+};
+
+type FlowCheckpoint = ModuleCheckpoint | AwaitingPostCheckpoint;
+
+const asFlowCheckpoint = (
+  checkpoint: ModuleCheckpoint | undefined,
+): FlowCheckpoint | undefined => checkpoint as FlowCheckpoint | undefined;
 
 const syntheticSignals = [
   { label: "反應中位數", value: "318 ms", note: "範例資料" },
@@ -34,9 +81,16 @@ const freshSession = (
   modules: ModuleId[],
 ): AssessmentSession => {
   const now = new Date().toISOString();
+  const rootRngSeed = randomSeed();
+  const inputProfile: InputProfile = {
+    modality: "keyboard",
+    preferredHand: "unspecified",
+    keyboardLayout: "pending-selection",
+  };
   return {
     manifest: {
       sessionId: crypto.randomUUID(),
+      appVersion: APP_VERSION,
       schemaVersion: SCHEMA_VERSION,
       protocolVersion: PROTOCOL_VERSION,
       createdAt: now,
@@ -44,16 +98,28 @@ const freshSession = (
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       locale: navigator.language,
       userAgent: navigator.userAgent,
+      revision: 0,
+      rootRngSeed,
+      clockEpochId: CLOCK_EPOCH_ID,
+      timeOriginMs: TIME_ORIGIN_MS,
       flow,
       requestedModules: modules,
       completedModules: [],
+      assignments: makeAssignments(modules, rootRngSeed),
       consent: {
         nonDiagnosticAccepted: false,
         localDataAccepted: false,
         acceptedAt: "",
       },
     },
+    build: currentBuildInfo(import.meta.env.VITE_GIT_COMMIT ?? null),
+    protocolSnapshot: modules.map((moduleId) => ({ ...protocols[moduleId] })),
+    migrationHistory: [],
+    contexts: [],
+    deviceProfile: captureDeviceProfile(inputProfile),
     modules: {},
+    checkpoints: {},
+    artifacts: [],
     qualityFlags: [],
     metrics: [],
     claims: [],
@@ -202,7 +268,7 @@ function Home({
         <section className="modules-section">
           <div className="section-heading">
             <div>
-              <span className="eyebrow">V0.1 / AVAILABLE NOW</span>
+              <span className="eyebrow">V0.1.1 / AVAILABLE NOW</span>
               <h2>五個最先有用的基線模組</h2>
             </div>
             <p>可以完整跑一輪，也可以只做今天有餘力的一組。</p>
@@ -241,7 +307,7 @@ function Home({
       </main>
       <footer className="site-footer">
         <strong>Phoenix Baseline</strong>
-        <span>v0.1.0 · Apache-2.0 code · CC BY 4.0 docs</span>
+        <span>v0.1.1 · Apache-2.0 code · CC BY 4.0 docs</span>
         <button type="button" onClick={() => onNavigate("about")}>
           資料與臨床界線
         </button>
@@ -334,56 +400,135 @@ function ScaleField({
   onChange,
 }: {
   label: string;
-  value: number;
+  value: number | null;
   onChange: (value: number) => void;
 }) {
   return (
     <label className="scale-field">
       <span>{label}</span>
-      <strong>{value}/10</strong>
-      <input
-        type="range"
-        min="0"
-        max="10"
-        value={value}
+      <strong>{value === null ? "尚未選擇" : `${value}/10`}</strong>
+      <select
+        required
+        value={value ?? ""}
         onChange={(event) => onChange(Number(event.target.value))}
-      />
+      >
+        <option value="" disabled>
+          請主動選擇 0–10
+        </option>
+        {Array.from({ length: 11 }, (_, score) => (
+          <option value={score} key={score}>
+            {score}
+          </option>
+        ))}
+      </select>
     </label>
   );
 }
+
+type SessionContextDraft = {
+  sleepHours: string;
+  wakeLocal: string;
+  lastMealLocal: string;
+  medicationTaken: boolean;
+  medicationLocal: string;
+  caffeine: string;
+  energy: number | null;
+  stress: number | null;
+  pain: number | null;
+  heatDiscomfort: number | null;
+  environment: string;
+  notes: string;
+  modality: InputProfile["modality"] | "";
+  preferredHand: InputProfile["preferredHand"] | "";
+  keyboardLayout: string;
+};
 
 function ContextForm({
   onSubmit,
   onCancel,
 }: {
-  onSubmit: (context: ContextSnapshot) => void;
+  onSubmit: (
+    context: SessionContextSnapshot,
+    inputProfile: InputProfile,
+  ) => void;
   onCancel: () => void;
 }) {
-  const [context, setContext] = useState<ContextSnapshot>({
-    sleepHours: 7,
-    wakeTime: "",
-    lastMealTime: "",
+  const [context, setContext] = useState<SessionContextDraft>({
+    sleepHours: "",
+    wakeLocal: "",
+    lastMealLocal: "",
     medicationTaken: false,
-    medicationTime: "",
-    caffeine: "無",
-    energy: 5,
-    stress: 5,
-    pain: 0,
-    heatDiscomfort: 0,
-    environment: "安靜室內",
+    medicationLocal: "",
+    caffeine: "",
+    energy: null,
+    stress: null,
+    pain: null,
+    heatDiscomfort: null,
+    environment: "",
     notes: "",
+    modality: "",
+    preferredHand: "",
+    keyboardLayout: "",
   });
-  const field = <K extends keyof ContextSnapshot>(
+  const field = <K extends keyof SessionContextDraft>(
     key: K,
-    value: ContextSnapshot[K],
+    value: SessionContextDraft[K],
   ) => setContext((current) => ({ ...current, [key]: value }));
+
+  const submit = () => {
+    if (
+      context.energy === null ||
+      context.stress === null ||
+      context.pain === null ||
+      context.heatDiscomfort === null ||
+      !context.modality ||
+      !context.preferredHand
+    )
+      return;
+    const stamp = nowStamp();
+    const wakeAt = localInputToIso(context.wakeLocal);
+    const lastMealAt = localInputToIso(context.lastMealLocal);
+    const medicationAt = context.medicationTaken
+      ? localInputToIso(context.medicationLocal)
+      : null;
+    const snapshot: SessionContextSnapshot = {
+      id: crypto.randomUUID(),
+      kind: "session",
+      capturedAt: stamp.wallTime,
+      sleepHours: Number(context.sleepHours),
+      wakeAt,
+      lastMealAt,
+      medicationTaken: context.medicationTaken,
+      medicationAt,
+      caffeine: context.caffeine,
+      energy: context.energy,
+      stress: context.stress,
+      pain: context.pain,
+      heatDiscomfort: context.heatDiscomfort,
+      environment: context.environment,
+      notes: context.notes,
+      timestampQuality: "full",
+      minutesSinceWake: minutesBetween(wakeAt, stamp.wallTime),
+      minutesSinceMeal: minutesBetween(lastMealAt, stamp.wallTime),
+      minutesSinceMedication: minutesBetween(medicationAt, stamp.wallTime),
+      ...stamp,
+    };
+    onSubmit(snapshot, {
+      modality: context.modality,
+      preferredHand: context.preferredHand,
+      keyboardLayout:
+        context.modality === "keyboard"
+          ? context.keyboardLayout.trim() || "unknown"
+          : "not-applicable",
+    });
+  };
   return (
     <main className="flow-page">
       <form
         className="context-card"
         onSubmit={(event) => {
           event.preventDefault();
-          onSubmit(context);
+          submit();
         }}
       >
         <div className="context-intro">
@@ -401,35 +546,37 @@ function ContextForm({
               step="0.25"
               required
               value={context.sleepHours}
-              onChange={(event) =>
-                field("sleepHours", Number(event.target.value))
-              }
+              onChange={(event) => field("sleepHours", event.target.value)}
             />
           </label>
           <label>
             <span>今天醒來時間</span>
             <input
-              type="time"
+              type="datetime-local"
               required
-              value={context.wakeTime}
-              onChange={(event) => field("wakeTime", event.target.value)}
+              value={context.wakeLocal}
+              onChange={(event) => field("wakeLocal", event.target.value)}
             />
           </label>
           <label>
             <span>最後進食時間</span>
             <input
-              type="time"
+              type="datetime-local"
               required
-              value={context.lastMealTime}
-              onChange={(event) => field("lastMealTime", event.target.value)}
+              value={context.lastMealLocal}
+              onChange={(event) => field("lastMealLocal", event.target.value)}
             />
           </label>
           <label>
             <span>咖啡因</span>
             <select
+              required
               value={context.caffeine}
               onChange={(event) => field("caffeine", event.target.value)}
             >
+              <option value="" disabled>
+                請選擇
+              </option>
               <option>無</option>
               <option>少量</option>
               <option>一杯</option>
@@ -450,10 +597,11 @@ function ContextForm({
             <label>
               <span>服藥時間</span>
               <input
-                type="time"
-                value={context.medicationTime}
+                type="datetime-local"
+                required
+                value={context.medicationLocal}
                 onChange={(event) =>
-                  field("medicationTime", event.target.value)
+                  field("medicationLocal", event.target.value)
                 }
               />
             </label>
@@ -461,9 +609,13 @@ function ContextForm({
           <label className="wide">
             <span>環境</span>
             <select
+              required
               value={context.environment}
               onChange={(event) => field("environment", event.target.value)}
             >
+              <option value="" disabled>
+                請選擇
+              </option>
               <option>安靜室內</option>
               <option>有談話或背景聲</option>
               <option>視覺雜亂</option>
@@ -471,6 +623,59 @@ function ContextForm({
               <option>其他</option>
             </select>
           </label>
+          <label>
+            <span>本次反應輸入方式</span>
+            <select
+              required
+              value={context.modality}
+              onChange={(event) =>
+                field(
+                  "modality",
+                  event.target.value as InputProfile["modality"],
+                )
+              }
+            >
+              <option value="" disabled>
+                請選擇並鎖定
+              </option>
+              <option value="keyboard">鍵盤</option>
+              <option value="pointer">滑鼠／觸控</option>
+            </select>
+          </label>
+          <label>
+            <span>慣用手</span>
+            <select
+              required
+              value={context.preferredHand}
+              onChange={(event) =>
+                field(
+                  "preferredHand",
+                  event.target.value as InputProfile["preferredHand"],
+                )
+              }
+            >
+              <option value="" disabled>
+                請選擇
+              </option>
+              <option value="left">左手</option>
+              <option value="right">右手</option>
+              <option value="both">雙手</option>
+              <option value="unspecified">不指定</option>
+            </select>
+          </label>
+          {context.modality === "keyboard" && (
+            <label className="wide">
+              <span>鍵盤配置</span>
+              <input
+                required
+                value={context.keyboardLayout}
+                onChange={(event) =>
+                  field("keyboardLayout", event.target.value)
+                }
+                placeholder="例如：注音／倉頡／英文 QWERTY"
+              />
+            </label>
+          )}
         </div>
         <div className="scales">
           <ScaleField
@@ -516,13 +721,209 @@ function ContextForm({
   );
 }
 
+type ModuleSnapshotDraft = {
+  energy: number | null;
+  stress: number | null;
+  pain: number | null;
+  heatDiscomfort: number | null;
+  fatigue: number | null;
+  effort: number | null;
+  distraction: number | null;
+  discomfort: number | null;
+  notes: string;
+};
+
+function ModuleSnapshotForm({
+  kind,
+  sessionId,
+  moduleId,
+  runId,
+  segmentId,
+  reason,
+  context,
+  onSubmit,
+  onCancel,
+}: {
+  kind: "pre" | "post";
+  sessionId: string;
+  moduleId: ModuleId;
+  runId: string;
+  segmentId: string;
+  reason: "start" | "resume";
+  context: SessionContextSnapshot;
+  onSubmit: (
+    snapshot: ModulePreSnapshot | ModulePostSnapshot,
+  ) => Promise<void> | void;
+  onCancel: () => void;
+}) {
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const [draft, setDraft] = useState<ModuleSnapshotDraft>({
+    energy: null,
+    stress: null,
+    pain: null,
+    heatDiscomfort: null,
+    fatigue: null,
+    effort: null,
+    distraction: null,
+    discomfort: null,
+    notes: "",
+  });
+  const field = <K extends keyof ModuleSnapshotDraft>(
+    key: K,
+    value: ModuleSnapshotDraft[K],
+  ) => setDraft((current) => ({ ...current, [key]: value }));
+  const required =
+    kind === "pre"
+      ? [
+          draft.energy,
+          draft.stress,
+          draft.pain,
+          draft.heatDiscomfort,
+          draft.distraction,
+        ]
+      : [
+          draft.fatigue,
+          draft.effort,
+          draft.distraction,
+          draft.discomfort,
+        ];
+
+  const submit = async () => {
+    if (submittingRef.current || required.some((value) => value === null))
+      return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    const stamp = nowStamp();
+    const intervals = {
+      minutesSinceWake: minutesBetween(context.wakeAt, stamp.wallTime),
+      minutesSinceMeal: minutesBetween(context.lastMealAt, stamp.wallTime),
+      minutesSinceMedication: minutesBetween(
+        context.medicationAt,
+        stamp.wallTime,
+      ),
+    };
+    try {
+      if (kind === "pre") {
+        await onSubmit({
+          id: crypto.randomUUID(),
+          kind: "module-pre",
+          sessionId,
+          moduleId,
+          runId,
+          segmentId,
+          reason,
+          capturedAt: stamp.wallTime,
+          energy: draft.energy as number,
+          stress: draft.stress as number,
+          pain: draft.pain as number,
+          heatDiscomfort: draft.heatDiscomfort as number,
+          distraction: draft.distraction as number,
+          notes: draft.notes,
+          ...intervals,
+          ...stamp,
+        });
+      } else {
+        await onSubmit({
+          id: crypto.randomUUID(),
+          kind: "module-post",
+          sessionId,
+          moduleId,
+          runId,
+          segmentId,
+          capturedAt: stamp.wallTime,
+          fatigue: draft.fatigue as number,
+          effort: draft.effort as number,
+          distraction: draft.distraction as number,
+          discomfort: draft.discomfort as number,
+          notes: draft.notes,
+          ...intervals,
+          ...stamp,
+        });
+      }
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <main className="flow-page">
+      <form
+        className="context-card"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submit();
+        }}
+      >
+        <div className="context-intro">
+          <span className="eyebrow">
+            {kind === "pre" ? "MODULE PRE-SNAPSHOT" : "MODULE POST-SNAPSHOT"}
+          </span>
+          <h1>
+            {kind === "pre"
+              ? `${protocols[moduleId].shortName}開始前，快速定位現在狀態。`
+              : "這一組完成後，留下剛才的負荷。"}
+          </h1>
+          <p>量尺不預填；每一格都需要由你主動選擇。</p>
+        </div>
+        <div className="scales">
+          {kind === "pre" ? (
+            <>
+              <ScaleField label="精神／能量" value={draft.energy} onChange={(value) => field("energy", value)} />
+              <ScaleField label="壓力" value={draft.stress} onChange={(value) => field("stress", value)} />
+              <ScaleField label="疼痛" value={draft.pain} onChange={(value) => field("pain", value)} />
+              <ScaleField label="熱不適" value={draft.heatDiscomfort} onChange={(value) => field("heatDiscomfort", value)} />
+              <ScaleField label="目前分心" value={draft.distraction} onChange={(value) => field("distraction", value)} />
+            </>
+          ) : (
+            <>
+              <ScaleField label="疲勞" value={draft.fatigue} onChange={(value) => field("fatigue", value)} />
+              <ScaleField label="費力程度" value={draft.effort} onChange={(value) => field("effort", value)} />
+              <ScaleField label="分心程度" value={draft.distraction} onChange={(value) => field("distraction", value)} />
+              <ScaleField label="整體不適" value={draft.discomfort} onChange={(value) => field("discomfort", value)} />
+            </>
+          )}
+        </div>
+        <label className="notes-field">
+          <span>補充（選填）</span>
+          <textarea
+            maxLength={500}
+            value={draft.notes}
+            onChange={(event) => field("notes", event.target.value)}
+          />
+        </label>
+        <div className="button-row">
+          <button className="primary-button" type="submit" disabled={submitting}>
+            {submitting
+              ? "正在保存…"
+              : kind === "pre"
+                ? "保存並開始模組"
+                : "保存並完成這一組"}
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={onCancel}
+            disabled={submitting}
+          >
+            稍後再做
+          </button>
+        </div>
+      </form>
+    </main>
+  );
+}
+
 function SessionMenu({
   session,
+  notice,
   onStart,
   onReport,
   onPause,
 }: {
   session: AssessmentSession;
+  notice?: string;
   onStart: (id: ModuleId) => void;
   onReport: () => void;
   onPause: () => void;
@@ -530,6 +931,9 @@ function SessionMenu({
   const complete = session.manifest.completedModules;
   const remaining = session.manifest.requestedModules.filter(
     (id) => !complete.includes(id),
+  );
+  const blockedModules = remaining.filter((id) =>
+    Boolean(moduleAssignmentIssue(session, id)),
   );
   return (
     <main className="flow-page">
@@ -546,23 +950,45 @@ function SessionMenu({
             <small>完成</small>
           </span>
         </div>
+        {(notice || blockedModules.length > 0) && (
+          <div className="evidence-box muted" role="status">
+            <strong>這份紀錄需要注意</strong>
+            <p>
+              {notice ||
+                "舊版或不完整題本不能繼續施測。既有結果仍可查看；若要施測未完成模組，請返回首頁建立新的 v0.1.1 session。"}
+            </p>
+          </div>
+        )}
         <div className="session-module-list">
-          {session.manifest.requestedModules.map((id) => (
-            <div className={complete.includes(id) ? "done" : ""} key={id}>
-              <span>{complete.includes(id) ? "✓" : "○"}</span>
-              <div>
-                <strong>{protocols[id].name}</strong>
-                <small>{protocols[id].durationMinutes} 分鐘</small>
+          {session.manifest.requestedModules.map((id) => {
+            const assignmentIssue = moduleAssignmentIssue(session, id);
+            return (
+              <div className={complete.includes(id) ? "done" : ""} key={id}>
+                <span>{complete.includes(id) ? "✓" : "○"}</span>
+                <div>
+                  <strong>{protocols[id].name}</strong>
+                  <small>
+                    {assignmentIssue ?? `${protocols[id].durationMinutes} 分鐘`}
+                  </small>
+                </div>
+                {complete.includes(id) ? (
+                  <em>已完成</em>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={Boolean(assignmentIssue)}
+                    onClick={() => onStart(id)}
+                  >
+                    {assignmentIssue
+                      ? "需建立新 session"
+                      : session.checkpoints[id]?.status === "interrupted"
+                        ? "重新快照並繼續"
+                        : "開始"}
+                  </button>
+                )}
               </div>
-              {complete.includes(id) ? (
-                <em>已完成</em>
-              ) : (
-                <button type="button" onClick={() => onStart(id)}>
-                  開始
-                </button>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
         <div className="button-row">
           {complete.length > 0 && (
@@ -734,7 +1160,7 @@ function ModelPage({ onSingle }: { onSingle: (id: ModuleId) => void }) {
         <span className="eyebrow">THE WHOLE MODEL</span>
         <h1>衡鑑的是「人 × 條件 × 時間」，不是一張總分。</h1>
         <p>
-          完整模型將認知、表達、數理、感覺、身體與環境拆開，再以可追溯證據整合。v0.1
+          完整模型將認知、表達、數理、感覺、身體與環境拆開，再以可追溯證據整合。v0.1.1
           是第一個可運作切片。
         </p>
       </section>
@@ -751,7 +1177,7 @@ function ModelPage({ onSingle }: { onSingle: (id: ModuleId) => void }) {
       <section className="construct-section">
         <div className="section-heading">
           <div>
-            <span className="eyebrow">CONSTRUCT TABLE · V0.1</span>
+            <span className="eyebrow">CONSTRUCT TABLE · V0.1.1</span>
             <h2>每個模組都先寫清楚能說與不能說什麼</h2>
           </div>
         </div>
@@ -941,110 +1367,575 @@ export default function App() {
   const [session, setSession] = useState<AssessmentSession | null>(null);
   const [step, setStep] = useState<SessionStep>("consent");
   const [activeModule, setActiveModule] = useState<ModuleId | null>(null);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null);
+  const [activePreSnapshotId, setActivePreSnapshotId] = useState<string | null>(
+    null,
+  );
+  const [preReason, setPreReason] = useState<"start" | "resume">("start");
   const [sessions, setSessions] = useState<AssessmentSession[]>([]);
   const [notice, setNotice] = useState("");
+  const sessionRef = useRef<AssessmentSession | null>(null);
+  const activeModuleRef = useRef<ModuleId | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  const flowGenerationRef = useRef(0);
+  const interruptingRef = useRef<string | null>(null);
+
+  const advanceFlow = useCallback(() => {
+    flowGenerationRef.current += 1;
+    interruptingRef.current = null;
+  }, []);
+  const activateModule = useCallback(
+    (moduleId: ModuleId, runId: string, segmentId: string) => {
+      activeModuleRef.current = moduleId;
+      activeRunIdRef.current = runId;
+      setActiveModule(moduleId);
+      setActiveRunId(runId);
+      setActiveSegmentId(segmentId);
+    },
+    [],
+  );
+  const clearActiveModule = useCallback(() => {
+    activeModuleRef.current = null;
+    activeRunIdRef.current = null;
+    setActiveModule(null);
+    setActiveRunId(null);
+    setActiveSegmentId(null);
+    setActivePreSnapshotId(null);
+  }, []);
+  const guardFor = useCallback(
+    (sessionId: string, moduleId?: ModuleId, runId?: string): SessionGuard => ({
+      sessionId,
+      generation: flowGenerationRef.current,
+      moduleId,
+      runId,
+    }),
+    [],
+  );
+  const guardIsCurrent = useCallback((guard: SessionGuard) => {
+    const current = sessionRef.current;
+    return sessionGuardMatches(guard, {
+      sessionId: current?.manifest.sessionId ?? null,
+      generation: flowGenerationRef.current,
+      moduleId: activeModuleRef.current,
+      runId: activeRunIdRef.current,
+    });
+  }, []);
+
+  const adoptSession = useCallback(
+    (next: AssessmentSession, guard?: SessionGuard) => {
+      if (guard && !guardIsCurrent(guard)) return false;
+      const current = sessionRef.current;
+      if (!current || current.manifest.sessionId !== next.manifest.sessionId)
+        return false;
+      if (current.manifest.revision > next.manifest.revision) return false;
+      sessionRef.current = next;
+      setSession(next);
+      return true;
+    },
+    [guardIsCurrent],
+  );
 
   const refreshSessions = useCallback(
     async () => setSessions(await listSessions()),
     [],
   );
   const addQualityFlag = useCallback(
-    (flag: QualityFlag) =>
-      setSession((current) => {
-        if (!current) return current;
-        const next = {
-          ...current,
-          qualityFlags: [...current.qualityFlags, flag],
-        };
-        void saveSession(next);
-        return next;
-      }),
-    [],
+    (flag: QualityFlag) => {
+      const current = sessionRef.current;
+      if (!current) return;
+      const guardedModule = flag.moduleId ?? activeModuleRef.current ?? undefined;
+      const guardedRun =
+        guardedModule === activeModuleRef.current
+          ? activeRunIdRef.current ?? undefined
+          : undefined;
+      const guard = guardFor(
+        current.manifest.sessionId,
+        guardedModule,
+        guardedRun,
+      );
+      void updateSession(current.manifest.sessionId, (latest) => ({
+        ...latest,
+        qualityFlags: [...latest.qualityFlags, flag],
+      }))
+        .then((next) => adoptSession(next, guard))
+        .catch(() => setNotice("品質旗標未能寫入本機。"));
+    },
+    [adoptSession, guardFor],
   );
   useEffect(() => {
     void refreshSessions();
   }, [refreshSessions]);
 
   useEffect(() => {
-    if (!session || !activeModule) return;
+    if (!activeModule || step !== "module-active") return;
+    let hiddenAt: number | null = null;
+    let affectedTrialId: string | undefined;
+    const finishInterval = () => {
+      if (hiddenAt === null) return;
+      const endedAt = performance.now();
+      addQualityFlag(
+        focusLossFlag(
+          activeModule,
+          affectedTrialId,
+          hiddenAt,
+          Math.max(hiddenAt, endedAt),
+        ),
+      );
+      hiddenAt = null;
+      affectedTrialId = undefined;
+    };
     const visibility = () => {
-      if (document.visibilityState === "hidden") {
-        addQualityFlag(focusLossFlag(activeModule));
-      }
+      if (document.visibilityState === "hidden" && hiddenAt === null) {
+        hiddenAt = performance.now();
+        affectedTrialId =
+          sessionRef.current?.checkpoints[activeModule]?.activeTrialId;
+      } else if (document.visibilityState === "visible") finishInterval();
     };
     document.addEventListener("visibilitychange", visibility);
-    return () => document.removeEventListener("visibilitychange", visibility);
-  }, [activeModule, session, addQualityFlag]);
+    return () => {
+      document.removeEventListener("visibilitychange", visibility);
+      finishInterval();
+    };
+  }, [activeModule, step, addQualityFlag]);
 
   const start = (flow: "full" | "single", modules: ModuleId[]) => {
-    setSession(freshSession(flow, modules));
+    const next = freshSession(flow, modules);
+    advanceFlow();
+    clearActiveModule();
+    sessionRef.current = next;
+    setSession(next);
     setStep("consent");
-    setActiveModule(null);
+    setNotice("");
   };
   const startFull = () => start("full", moduleOrder);
   const startSingle = (id: ModuleId) => start("single", [id]);
   const accept = async (next: AssessmentSession) => {
-    setSession(next);
-    setStep("context");
-    await saveSession(next);
-    refreshSessions();
-  };
-  const saveContext = async (context: ContextSnapshot) => {
-    if (!session) return;
-    const next = { ...session, context };
-    setSession(next);
-    setStep("menu");
-    await saveSession(next);
-    refreshSessions();
-  };
-  const completeModule = async (result: ModuleResult) => {
-    if (!session) return;
-    const completed = Array.from(
-      new Set([...session.manifest.completedModules, result.moduleId]),
-    );
-    let next: AssessmentSession = {
-      ...session,
-      manifest: { ...session.manifest, completedModules: completed },
-      modules: { ...session.modules, [result.moduleId]: result },
-    };
-    next = { ...next, ...deriveEvidence(next) };
-    setSession(next);
-    setActiveModule(null);
-    setStep(
-      completed.length === session.manifest.requestedModules.length
-        ? "report"
-        : "menu",
-    );
-    await saveSession(next);
-    refreshSessions();
-  };
-  const pause = async () => {
-    if (session) {
-      const next = activeModule
-        ? {
-            ...session,
-            qualityFlags: [
-              ...session.qualityFlags,
-              interruptionFlag(activeModule),
-            ],
-          }
-        : session;
-      await saveSession(next);
+    const guard = guardFor(next.manifest.sessionId);
+    try {
+      const persisted = await saveSession(next);
+      if (adoptSession(persisted, guard)) setStep("context");
+      void refreshSessions();
+    } catch {
+      setNotice("無法建立本機 session，尚未開始施測。請檢查瀏覽器儲存空間。");
     }
+  };
+
+  const saveContext = async (
+    context: SessionContextSnapshot,
+    inputProfile: InputProfile,
+  ) => {
+    const current = sessionRef.current;
+    if (!current) return;
+    const guard = guardFor(current.manifest.sessionId);
+    try {
+      const estimatedRefreshHz = await estimateRefreshRate(45).catch(
+        () => null,
+      );
+      if (!guardIsCurrent(guard)) return;
+      const persisted = await updateSession(
+        current.manifest.sessionId,
+        (latest) => ({
+          ...latest,
+          context,
+          contexts: [
+            ...latest.contexts.filter((item) => item.kind !== "session"),
+            context,
+          ],
+          deviceProfile: captureDeviceProfile(
+            inputProfile,
+            estimatedRefreshHz,
+          ),
+        }),
+      );
+      if (adoptSession(persisted, guard)) setStep("menu");
+      void refreshSessions();
+    } catch {
+      setNotice("Session 狀態未能保存，流程尚未開始。");
+    }
+  };
+
+  const beginModule = (moduleId: ModuleId) => {
+    const current = sessionRef.current;
+    if (!current) return;
+    const assignmentIssue = moduleAssignmentIssue(current, moduleId);
+    if (assignmentIssue) {
+      setNotice(assignmentIssue);
+      setStep("menu");
+      return;
+    }
+    const checkpoint = asFlowCheckpoint(current.checkpoints[moduleId]);
+    if (checkpoint?.status === "awaiting-post" && !checkpoint.pendingResult) {
+      clearActiveModule();
+      setNotice(
+        "等待 post snapshot 的資料已損壞，無法安全完成；請保留或匯出既有紀錄，並建立新的 session。",
+      );
+      setStep("menu");
+      return;
+    }
+    advanceFlow();
+    setNotice("");
+    if (checkpoint?.status === "awaiting-post" && checkpoint.pendingResult) {
+      const latestPre = [...current.contexts]
+        .reverse()
+        .find(
+          (item) =>
+            item.kind === "module-pre" &&
+            item.moduleId === moduleId &&
+            item.runId === checkpoint.runId,
+        );
+      activateModule(
+        moduleId,
+        checkpoint.runId,
+        latestPre?.kind === "module-pre"
+          ? latestPre.segmentId
+          : crypto.randomUUID(),
+      );
+      setStep("module-post");
+      return;
+    }
+    activateModule(
+      moduleId,
+      checkpoint?.runId ?? crypto.randomUUID(),
+      crypto.randomUUID(),
+    );
+    setActivePreSnapshotId(null);
+    setPreReason(checkpoint ? "resume" : "start");
+    setStep("module-pre");
+  };
+
+  const saveModulePre = async (snapshot: ModulePreSnapshot) => {
+    const current = sessionRef.current;
+    if (!current || !activeModule || !activeRunId) return;
+    const moduleId = activeModule;
+    const runId = activeRunId;
+    const guard = guardFor(current.manifest.sessionId, moduleId, runId);
+    if (
+      snapshot.sessionId !== current.manifest.sessionId ||
+      snapshot.moduleId !== moduleId ||
+      snapshot.runId !== runId
+    ) {
+      setNotice("模組前狀態與目前 session/run 不一致，已拒絕保存。");
+      return;
+    }
+    try {
+      const persisted = await updateSession(
+        current.manifest.sessionId,
+        (latest) => {
+          const previous = latest.checkpoints[moduleId];
+          if (previous && previous.runId !== runId)
+            throw new Error("模組 run 已變更，拒絕過期的 pre snapshot。");
+          const checkpoint: ModuleCheckpoint = previous
+            ? {
+                ...previous,
+                runId,
+                status: "in-progress",
+                updatedAt: snapshot.capturedAt,
+                contextBeforeIds: Array.from(
+                  new Set([...previous.contextBeforeIds, snapshot.id]),
+                ),
+                pendingResult: undefined,
+              }
+            : {
+                moduleId,
+                runId,
+                status: "in-progress",
+                startedAt: snapshot.capturedAt,
+                updatedAt: snapshot.capturedAt,
+                nextTrialIndex: 0,
+                contextBeforeIds: [snapshot.id],
+                trials: [],
+                events: [],
+                artifacts: [],
+                state: {},
+              };
+          return {
+            ...latest,
+            contexts: [...latest.contexts, snapshot],
+            checkpoints: {
+              ...latest.checkpoints,
+              [moduleId]: checkpoint,
+            },
+          };
+        },
+      );
+      if (adoptSession(persisted, guard)) {
+        setActivePreSnapshotId(snapshot.id);
+        setStep("module-active");
+      }
+    } catch {
+      setNotice("模組前狀態未能保存，因此尚未開始刺激。");
+    }
+  };
+
+  const checkpointModule = useCallback(
+    async (
+      checkpoint: ModuleCheckpoint,
+      audioArtifacts: AudioArtifact[] = [],
+    ) => {
+      const current = sessionRef.current;
+      if (!current) throw new Error("Session is not active.");
+      const guard = guardFor(
+        current.manifest.sessionId,
+        checkpoint.moduleId,
+        checkpoint.runId,
+      );
+      if (!guardIsCurrent(guard))
+        throw new Error("拒絕寫入已離開或已更換 run 的 checkpoint。");
+      const persisted = await saveCheckpointBundle(
+        current.manifest.sessionId,
+        checkpoint,
+        audioArtifacts,
+      );
+      adoptSession(persisted, guard);
+    },
+    [adoptSession, guardFor, guardIsCurrent],
+  );
+
+  const completeModuleCandidate = useCallback(
+    async (result: ModuleResult) => {
+      const current = sessionRef.current;
+      if (!current) return;
+      const guard = guardFor(
+        current.manifest.sessionId,
+        result.moduleId,
+        result.runId,
+      );
+      if (!guardIsCurrent(guard)) return;
+      try {
+        const persisted = await updateSession(
+          current.manifest.sessionId,
+          (latest) => {
+            const measured = applyVisibilityQuality(result, latest.qualityFlags);
+            const previous = latest.checkpoints[measured.moduleId];
+            if (!previous || previous.runId !== measured.runId)
+              throw new Error("模組 run 已變更，拒絕過期的完成結果。");
+            const awaiting: ModuleCheckpoint = {
+              moduleId: measured.moduleId,
+              runId: measured.runId,
+              status: "awaiting-post",
+              startedAt: previous?.startedAt ?? measured.startedAt,
+              updatedAt: new Date().toISOString(),
+              nextTrialIndex: measured.trials.length,
+              contextBeforeIds: measured.contextBeforeIds,
+              trials: measured.trials,
+              events: measured.events,
+              artifacts: measured.artifacts,
+              state: previous?.state ?? {},
+              pendingResult: measured,
+            };
+            return {
+              ...latest,
+              checkpoints: {
+                ...latest.checkpoints,
+                [measured.moduleId]: awaiting,
+              },
+            };
+          },
+        );
+        if (adoptSession(persisted, guard)) setStep("module-post");
+      } catch {
+        setNotice("完成結果未能進入 post snapshot；checkpoint 已停止前進。");
+      }
+    },
+    [adoptSession, guardFor, guardIsCurrent],
+  );
+
+  const saveModulePost = async (snapshot: ModulePostSnapshot) => {
+    const current = sessionRef.current;
+    if (!current || !activeModule || !activeRunId) return;
+    const moduleId = activeModule;
+    const runId = activeRunId;
+    const guard = guardFor(current.manifest.sessionId, moduleId, runId);
+    if (
+      snapshot.sessionId !== current.manifest.sessionId ||
+      snapshot.moduleId !== moduleId ||
+      snapshot.runId !== runId
+    ) {
+      setNotice("模組後狀態與目前 session/run 不一致，已拒絕保存。");
+      return;
+    }
+    try {
+      const persisted = await updateSession(
+        current.manifest.sessionId,
+        (latest) => {
+          const checkpoint = asFlowCheckpoint(
+            latest.checkpoints[moduleId],
+          );
+          if (
+            checkpoint?.status !== "awaiting-post" ||
+            !checkpoint.pendingResult ||
+            checkpoint.runId !== runId
+          )
+            throw new Error("找不到等待 post snapshot 的模組結果。");
+          const measured = applyVisibilityQuality(
+            checkpoint.pendingResult,
+            latest.qualityFlags,
+          );
+          const result: ModuleResult = {
+            ...measured,
+            postSnapshotId: snapshot.id,
+            contextAfterId: snapshot.id,
+            trials: measured.trials.map((trial) => ({
+              ...trial,
+              contextAfterId: snapshot.id,
+            })),
+          };
+          const checkpoints = { ...latest.checkpoints };
+          delete checkpoints[moduleId];
+          const completedModules = Array.from(
+            new Set([...latest.manifest.completedModules, moduleId]),
+          );
+          const artifactMap = new Map(
+            [...latest.artifacts, ...result.artifacts].map((artifact) => [
+              artifact.id,
+              artifact,
+            ]),
+          );
+          const base: AssessmentSession = {
+            ...latest,
+            manifest: { ...latest.manifest, completedModules },
+            contexts: [...latest.contexts, snapshot],
+            modules: { ...latest.modules, [moduleId]: result },
+            checkpoints,
+            artifacts: [...artifactMap.values()],
+          };
+          return { ...base, ...deriveEvidence(base) };
+        },
+      );
+      if (!adoptSession(persisted, guard)) return;
+      const finished = persisted.manifest.requestedModules.every((moduleId) =>
+        persisted.manifest.completedModules.includes(moduleId),
+      );
+      advanceFlow();
+      clearActiveModule();
+      setStep(finished ? "report" : "menu");
+      void refreshSessions();
+    } catch (error) {
+      setNotice(
+        error instanceof Error ? error.message : "模組後狀態未能保存。",
+      );
+    }
+  };
+
+  const interruptModule = useCallback(
+    async (checkpoint?: ModuleCheckpoint) => {
+      const current = sessionRef.current;
+      const moduleId = checkpoint?.moduleId ?? activeModuleRef.current;
+      const runId = checkpoint?.runId ?? activeRunIdRef.current;
+      if (!current || !moduleId || !runId) return;
+      const interruptKey = `${current.manifest.sessionId}:${moduleId}:${runId}:${flowGenerationRef.current}`;
+      if (interruptingRef.current === interruptKey) return;
+      const guard = guardFor(current.manifest.sessionId, moduleId, runId);
+      if (!guardIsCurrent(guard)) return;
+      interruptingRef.current = interruptKey;
+      try {
+        const persisted = await updateSession(
+          current.manifest.sessionId,
+          (latest) => {
+            const previous = checkpoint ?? latest.checkpoints[moduleId];
+            if (!previous) return latest;
+            if (previous.runId !== runId)
+              throw new Error("模組 run 已變更，拒絕過期的中斷結果。");
+            const interrupted: ModuleCheckpoint = {
+              ...previous,
+              status: "interrupted",
+              updatedAt: new Date().toISOString(),
+              pendingResult: undefined,
+            };
+            return {
+              ...latest,
+              checkpoints: {
+                ...latest.checkpoints,
+                [moduleId]: interrupted,
+              },
+              qualityFlags: [
+                ...latest.qualityFlags,
+                interruptionFlag(moduleId, interrupted.activeTrialId),
+              ],
+            };
+          },
+        );
+        if (!adoptSession(persisted, guard)) return;
+        advanceFlow();
+        sessionRef.current = null;
+        setSession(null);
+        clearActiveModule();
+        setView("home");
+        void refreshSessions();
+      } catch {
+        if (interruptingRef.current === interruptKey)
+          interruptingRef.current = null;
+        setNotice("中斷 checkpoint 未能保存；請勿關閉頁面並再試一次。");
+      }
+    },
+    [
+      adoptSession,
+      advanceFlow,
+      clearActiveModule,
+      guardFor,
+      guardIsCurrent,
+      refreshSessions,
+    ],
+  );
+
+  const pause = () => {
+    advanceFlow();
+    sessionRef.current = null;
     setSession(null);
-    setActiveModule(null);
+    clearActiveModule();
     setView("home");
     void refreshSessions();
   };
+
   const resume = (item: AssessmentSession) => {
+    advanceFlow();
+    clearActiveModule();
+    sessionRef.current = item;
     setSession(item);
-    setStep(
-      item.context
-        ? item.manifest.completedModules.length
-          ? "report"
-          : "menu"
-        : "context",
+    const awaiting = Object.entries(item.checkpoints).find(
+      ([, checkpoint]) => checkpoint?.status === "awaiting-post",
     );
+    if (awaiting) {
+      const [moduleId, rawCheckpoint] = awaiting as [
+        ModuleId,
+        ModuleCheckpoint,
+      ];
+      const checkpoint = asFlowCheckpoint(rawCheckpoint);
+      if (!checkpoint?.pendingResult) {
+        setNotice(
+          "等待 post snapshot 的 checkpoint 缺少完成結果，已回到模組選單；請勿繼續這個損壞的 run。",
+        );
+        setStep("menu");
+        setView("home");
+        return;
+      }
+      const latestPre = [...item.contexts]
+        .reverse()
+        .find(
+          (context) =>
+            context.kind === "module-pre" &&
+            context.moduleId === moduleId &&
+            context.runId === checkpoint?.runId,
+        );
+      activateModule(
+        moduleId,
+        checkpoint.runId,
+        latestPre?.kind === "module-pre"
+          ? latestPre.segmentId
+          : crypto.randomUUID(),
+      );
+      setStep("module-post");
+    } else if (!item.manifest.consent.nonDiagnosticAccepted) {
+      setStep("consent");
+    } else if (!item.context) {
+      setStep("context");
+    } else {
+      const finished = item.manifest.requestedModules.every((moduleId) =>
+        item.manifest.completedModules.includes(moduleId),
+      );
+      setStep(finished ? "report" : "menu");
+    }
     setView("home");
   };
   const remove = async (id: string) => {
@@ -1056,9 +1947,9 @@ export default function App() {
   const importFile = async (file: File) => {
     try {
       const imported = await importAnalysisZip(file);
-      await saveSession(imported);
+      await saveImportedPackage(imported.session, imported.audioArtifacts);
       setNotice("分析包已匯入這台裝置。");
-      refreshSessions();
+      void refreshSessions();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "匯入失敗");
     }
@@ -1066,14 +1957,94 @@ export default function App() {
 
   let shell = null;
   if (session) {
-    if (activeModule)
+    if (
+      activeModule &&
+      activeRunId &&
+      activeSegmentId &&
+      step === "module-pre" &&
+      session.context
+    )
       shell = (
-        <ModuleRunner
-          moduleId={activeModule}
+        <ModuleSnapshotForm
+          key={`pre-${activeRunId}-${activeSegmentId}`}
+          kind="pre"
           sessionId={session.manifest.sessionId}
-          onComplete={completeModule}
-          onExit={pause}
-          onQualityFlag={addQualityFlag}
+          moduleId={activeModule}
+          runId={activeRunId}
+          segmentId={activeSegmentId}
+          reason={preReason}
+          context={session.context}
+          onSubmit={(snapshot) =>
+            snapshot.kind === "module-pre"
+              ? saveModulePre(snapshot)
+              : Promise.resolve()
+          }
+          onCancel={() => {
+            advanceFlow();
+            clearActiveModule();
+            setStep("menu");
+          }}
+        />
+      );
+    else if (
+      activeModule &&
+      activeRunId &&
+      activePreSnapshotId &&
+      step === "module-active"
+    ) {
+      const assignment = session.manifest.assignments[activeModule];
+      if (!assignment || moduleAssignmentIssue(session, activeModule))
+        shell = (
+          <main className="flow-page">
+            <section className="consent-card">
+              <h1>這份 session 缺少可重現題本設定。</h1>
+              <p>為避免產生不可追溯 trial，這個模組沒有啟動。</p>
+              <button className="secondary-button" onClick={pause}>
+                返回首頁
+              </button>
+            </section>
+          </main>
+        );
+      else
+        shell = (
+          <ModuleRunner
+            moduleId={activeModule}
+            sessionId={session.manifest.sessionId}
+            runId={activeRunId}
+            assignment={assignment}
+            inputProfile={session.deviceProfile.inputProfile}
+            deviceProfile={session.deviceProfile}
+            contextBeforeId={activePreSnapshotId}
+            checkpoint={session.checkpoints[activeModule]}
+            onCheckpoint={checkpointModule}
+            onComplete={(result) => void completeModuleCandidate(result)}
+            onExit={interruptModule}
+            onQualityFlag={addQualityFlag}
+          />
+        );
+    } else if (
+      activeModule &&
+      activeRunId &&
+      activeSegmentId &&
+      step === "module-post" &&
+      session.context
+    )
+      shell = (
+        <ModuleSnapshotForm
+          key={`post-${activeRunId}-${activeSegmentId}`}
+          kind="post"
+          sessionId={session.manifest.sessionId}
+          moduleId={activeModule}
+          runId={activeRunId}
+          segmentId={activeSegmentId}
+          reason="resume"
+          context={session.context}
+          onSubmit={(snapshot) =>
+            snapshot.kind === "module-post"
+              ? saveModulePost(snapshot)
+              : Promise.resolve()
+          }
+          onCancel={pause}
         />
       );
     else if (step === "consent")
@@ -1086,7 +2057,8 @@ export default function App() {
       shell = (
         <SessionMenu
           session={session}
-          onStart={setActiveModule}
+          notice={notice}
+          onStart={beginModule}
           onReport={() => setStep("report")}
           onPause={pause}
         />
